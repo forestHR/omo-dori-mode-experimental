@@ -582,7 +582,7 @@ A KakaoTalk message (`kakao-watch.ts`):
 {"ts":"...","id":"<log id>","channel_id":"<chat id>","scope":"kakao","room":"<room name>","author_id":"<kakao user id>","author_name":"<nickname>","author_kind":"owner","content":"...","sent_at":1791900000,"mentions_self":false}
 ```
 
-A Slack message (`slack-watch.ts`); `addressed` is `dm`, `mention`, `own-thread`, `name`, `watched` or `null` (`mentions_self` is true for `mention` and `name`), `author_kind` is `owner`, `member` or `bot` (with a bot, `author_id` is its bot id), and `reply_thread` is the `--thread` of an answer (`null`: answer in the DM itself):
+A Slack message (`slack-watch.ts`); `addressed` is `dm`, `mention` (the bot user `<@U...>` or the bot id `<@B...>`), `own-thread`, `name`, `watched` or `null` (`mentions_self` is true for `mention` and `name`), `author_kind` is `owner`, `member` or `bot` (with a bot, `author_id` is its bot id), and `reply_thread` is the `--thread` of an answer (`null`: answer in the DM itself):
 
 ```json
 {"ts":"...","id":"<message ts>","channel_id":"<channel id>","thread_ts":null,"reply_thread":"<ts>","scope":"slack","author_id":"<member id>","author_name":"<display name>","author_kind":"member","addressed":"mention","mentions_self":true,"content":"..."}

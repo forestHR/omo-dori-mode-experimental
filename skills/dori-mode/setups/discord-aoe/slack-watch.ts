@@ -162,8 +162,11 @@ export class SlackWatch {
     this.deps.note?.("done", channel, ts, attempt);
   }
 
+  // a mention by the bot id (<@B...>, as a client writes when the app is picked rather than its bot user) comes as a
+  // plain message, not app_mention
   private mentioned(ev: SlackEvent): boolean {
-    return ev.type === "app_mention" || (ev.text ?? "").includes(`<@${this.self.userId}>`);
+    const text = ev.text ?? "";
+    return ev.type === "app_mention" || text.includes(`<@${this.self.userId}>`) || (!!this.self.botId && text.includes(`<@${this.self.botId}>`));
   }
 
   private isDm(ev: SlackEvent): boolean {

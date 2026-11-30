@@ -622,6 +622,27 @@ test("in a watched channel a stronger value wins (dm, mention, own-thread, name,
   expect(slack.calls.filter((c) => c.method === "reactions.add").map((c) => c.body.timestamp)).toEqual(["1700000000.000100", "1700000000.000510", "1700000000.000520", "1700000000.000200", "1700000000.000900"]);
 });
 
+test("a mention of the bot id in a watched channel is a mention that wakes the lead, not only watched", async () => {
+  // Given a watched channel (auth.test gives user UBOT and bot BBOT)
+  const slack = fakeSlack();
+  const w = await watcher(slack, [], 30_000, { DORI_SLACK_WATCH_CHANNELS: "CW1" });
+  // When a person mentions the bot id, which Slack sends as a plain message, and another posts a plain line
+  slack.event({ type: "message", channel: "CW1", user: "UGUEST", text: "<@BBOT> 진행상황 정리해서 올려", ts: "1700000000.000100" });
+  slack.event({ type: "message", channel: "CW1", user: "UGUEST", text: "그냥 글", ts: "1700000000.000110" });
+  await slack.until("both SLACK_MSG lines", () => w.msgs().length === 2);
+  // Then
+  expect(w.rows().map((r) => [r.id, r.addressed, r.mentions_self])).toEqual([
+    ["1700000000.000100", "mention", true],
+    ["1700000000.000110", "watched", false],
+  ]);
+  expect(w.msgs()).toEqual([
+    "SLACK_MSG CW1 1700000000.000100 mention name-UGUEST: <@BBOT> 진행상황 정리해서 올려",
+    "SLACK_MSG CW1 1700000000.000110 watched name-UGUEST: 그냥 글",
+  ]);
+  // eyes go on the mention only
+  expect(slack.calls.filter((c) => c.method === "reactions.add").map((c) => c.body.timestamp)).toEqual(["1700000000.000100"]);
+});
+
 test("a channel not on the watch list stays as it was: a person's plain post is in the inbox only, a bot's plain post is dropped, a name still wakes", async () => {
   // Given one watched channel and names
   const slack = fakeSlack();
