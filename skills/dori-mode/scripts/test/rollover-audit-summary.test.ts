@@ -59,6 +59,33 @@ test("the weekly summary counts distinct automatic refusals by reason and exclud
   expect(summary).not.toContain("교대 기능 고칠 거리 없음");
 });
 
+test("a lead moved to a new session in its herdr pane, logged only in the rollover log, counts as a move, once per attempt", () => {
+  // Given two committed lead moves in the week (the herdr path writes no result.json), one logged twice, and an old one
+  const move = {
+    kind: "rollover" as const,
+    who: "lead" as const,
+    at: "2026-10-18T10:00:00.000Z",
+    key: "lead",
+    from: "w1:p1",
+    to: "w1:p1",
+    approvedBy: "auto:handover.autoRolloverLead",
+    signals: {},
+    steps: [],
+    result: COMMITTED,
+    reasons: [],
+  };
+  appendRollover(state.dir, move);
+  appendRollover(state.dir, move);
+  appendRollover(state.dir, { ...move, at: "2026-10-19T08:00:00.000Z" });
+  appendRollover(state.dir, { ...move, at: "2026-10-01T08:00:00.000Z" });
+  // When
+  const summary = auditSummary(state.dir, Date.parse("2026-10-19T10:30:00Z"));
+  // Then
+  expect(summary).toContain("지난 7일 교대 2번(점검 0; 리드 새 세션 교대 2번은 점검 대상 아님)");
+  expect(summary).toContain("자동 교대 실패 0번");
+  expect(summary).toContain("교대 기능 고칠 거리 없음");
+});
+
 test("the weekly summary never says there is nothing to fix when an automatic move failed", () => {
   // Given
   appendRollover(state.dir, {
