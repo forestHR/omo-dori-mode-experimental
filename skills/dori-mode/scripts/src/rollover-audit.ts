@@ -583,6 +583,7 @@ export const auditSummary = (stateDir: string, now: number, days = 7): string =>
     days,
     since,
     moved: moved.length,
+    movedLeadAts: moved.filter((c) => c.who === "lead").map((c) => c.at),
     audited: moved.filter((c) => readJson<Marker>(markerFile(c.note))?.status === "done").length,
     rows,
     rollovers: readRollovers(stateDir),

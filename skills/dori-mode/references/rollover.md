@@ -161,7 +161,7 @@ It does not weaken the checks before the commit (the probe acks, the monitor che
 
 ## 2026-11-23 release note
 
-An automatic lead handover refused for a missing or empty dated note now sends one actionable alert per note path through the existing lead-alert route. Writing a new, nonempty note lets the next freshness tick retry immediately; a still-missing note keeps the configured backoff, and a new date gets a separate alert. The weekly summary now counts distinct automatic refusals and failures by reason and does not say there is nothing to fix while either exists.
+An automatic lead handover refused for a missing or empty dated note now sends one actionable alert per note path through the existing lead-alert route. Writing a new, nonempty note lets the next freshness tick retry immediately; a still-missing note keeps the configured backoff, and a new date gets a separate alert. The weekly summary now counts distinct automatic refusals and failures by reason and does not say there is nothing to fix while either exists. A lead moved to a new session in its herdr pane writes no `result.json`, only a committed rollover-log row, so the summary counts those rows as moves too (once per attempt) and says they are not audited.
 
 ## What a lane handover carries and what it refuses
 

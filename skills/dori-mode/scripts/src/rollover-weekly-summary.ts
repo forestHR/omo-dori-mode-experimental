@@ -8,6 +8,8 @@ type WeeklyAuditSnapshot = {
   readonly days: number;
   readonly since: string;
   readonly moved: number;
+  // when each lead handover counted in moved (a result.json) committed: a rollover-log row near one of these is that move
+  readonly movedLeadAts: readonly string[];
   readonly audited: number;
   readonly rows: readonly AuditRow[];
   readonly rollovers: readonly RolloverEntry[];
@@ -40,8 +42,17 @@ export const buildWeeklyAuditSummary = (snapshot: WeeklyAuditSnapshot): string =
   const attempts = [...unique.values()];
   const refused = attempts.filter((entry) => entry.result === "refused");
   const failed = attempts.filter((entry) => entry.result !== "refused" && entry.result !== COMMITTED && !snapshot.committedResults.has(entry.result));
+  // The herdr lead path writes no result.json, only a committed rollover-log row: those moves count too (not audited)
+  const leadMoves = new Set<string>();
+  for (const entry of snapshot.rollovers) {
+    if (entry.kind !== "rollover" || entry.who !== "lead" || entry.result !== COMMITTED || entry.at < snapshot.since) continue;
+    const at = Date.parse(entry.at);
+    if (!snapshot.movedLeadAts.some((m) => Math.abs(Date.parse(m) - at) <= 120_000)) leadMoves.add(entry.at);
+  }
+  const moved = snapshot.moved + leadMoves.size;
+  const unaudited = leadMoves.size ? `; 리드 새 세션 교대 ${leadMoves.size}번은 점검 대상 아님` : "";
   const automatic = `자동 교대 거절 ${refused.length}번 (${reasonCounts(refused)}); 자동 교대 실패 ${failed.length}번 (${reasonCounts(failed)})`;
-  const head = `[ROLLOVER_AUDIT] 지난 ${snapshot.days}일 교대 ${snapshot.moved}번(점검 ${snapshot.audited}), 빠진 것 ${rows.length}건(교대 전 보충 ${by((row) => row.stage === "supplement")} · 교대 뒤 점검 ${by((row) => row.stage === "audit")} · 신고 ${by((row) => row.stage === "reported")}; 고침 ${by((row) => row.fixed)}, 못 고침 ${by((row) => !row.fixed)}; ${automatic})`;
+  const head = `[ROLLOVER_AUDIT] 지난 ${snapshot.days}일 교대 ${moved}번(점검 ${snapshot.audited}${unaudited}), 빠진 것 ${rows.length}건(교대 전 보충 ${by((row) => row.stage === "supplement")} · 교대 뒤 점검 ${by((row) => row.stage === "audit")} · 신고 ${by((row) => row.stage === "reported")}; 고침 ${by((row) => row.fixed)}, 못 고침 ${by((row) => !row.fixed)}; ${automatic})`;
   if (!rows.length) {
     return refused.length || failed.length
       ? `${head}. 자동 교대 거절·실패를 확인하세요.`
