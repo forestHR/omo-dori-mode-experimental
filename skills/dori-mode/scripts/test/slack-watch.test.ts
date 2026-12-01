@@ -741,6 +741,98 @@ test("a connection that goes silent without a close is replaced by a fresh one",
   expect(opened.slice(0, 2)).toEqual(["wss://fake/1", "wss://fake/2"]);
 });
 
+test("a socket that closes by itself says its close code, reason and age before the next connection", async () => {
+  // Given a first socket that Slack closes 1534 s after its hello, then a second one that only says hello
+  const lines: string[] = [];
+  const stop = { stopped: false };
+  let clock = 0;
+  let opens = 0;
+  let wake = () => {};
+  const done = runSocket(
+    {
+      connect: async () => `wss://fake/${opens + 1}`,
+      open: (_url, on) => {
+        const first = ++opens === 1;
+        queueMicrotask(() => {
+          on.message(JSON.stringify({ type: "hello" }));
+          if (!first) return;
+          clock += 1_534_000;
+          on.close(1006, "");
+          // the same socket's error after its close is the same end, not a second line
+          on.close(undefined, "error late");
+        });
+        return { send: () => {}, close: () => {}, ping: () => {} };
+      },
+      handle: async () => {},
+      log: (l) => {
+        lines.push(l);
+        wake();
+      },
+      sleep: async () => {},
+      pingMs: 20,
+      now: () => clock,
+    },
+    stop,
+  );
+  // When
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no reconnect: ${lines.join(" | ")}`)), 5000);
+    wake = () => {
+      if (!lines.includes("SLACK_WATCH_RECONNECTED")) return;
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  stop.stopped = true;
+  await done;
+  // Then
+  expect(lines.slice(0, 3)).toEqual(["SLACK_WATCH_READY", "SLACK_WATCH_CLOSED code 1006 reason - after 1534s, opening a new connection", "SLACK_WATCH_RECONNECTED"]);
+});
+
+test("a close that follows Slack's disconnect message is not reported as unplanned", async () => {
+  // Given a socket that sends a refresh warning and then closes
+  const lines: string[] = [];
+  const stop = { stopped: false };
+  let opens = 0;
+  let wake = () => {};
+  const done = runSocket(
+    {
+      connect: async () => `wss://fake/${opens + 1}`,
+      open: (_url, on) => {
+        const first = ++opens === 1;
+        queueMicrotask(() => {
+          on.message(JSON.stringify({ type: "hello" }));
+          if (!first) return;
+          on.message(JSON.stringify({ type: "disconnect", reason: "warning" }));
+          on.close(1000, "bye");
+        });
+        return { send: () => {}, close: () => {}, ping: () => {} };
+      },
+      handle: async () => {},
+      log: (l) => {
+        lines.push(l);
+        wake();
+      },
+      sleep: async () => {},
+      pingMs: 20,
+    },
+    stop,
+  );
+  // When
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no reconnect: ${lines.join(" | ")}`)), 5000);
+    wake = () => {
+      if (!lines.includes("SLACK_WATCH_RECONNECTED")) return;
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  stop.stopped = true;
+  await done;
+  // Then
+  expect(lines.slice(0, 3)).toEqual(["SLACK_WATCH_READY", "SLACK_WATCH_REFRESH warning", "SLACK_WATCH_RECONNECTED"]);
+});
+
 test("without tokens the watcher is off and exits 0; a member's token is refused", async () => {
   // Given
   const dir = scratch();

@@ -242,19 +242,22 @@ export class SlackWatch {
 
 export type Sock = { send: (data: string) => void; close: () => void; ping: () => void };
 export type SocketDeps = {
-  readonly open: (url: string, on: { message: (data: string) => void; close: () => void; pong: () => void }) => Sock;
+  readonly open: (url: string, on: { message: (data: string) => void; close: (code?: number, reason?: string) => void; pong: () => void }) => Sock;
   readonly connect: () => Promise<string>;
   readonly handle: (ev: SlackEvent) => Promise<unknown>;
   readonly log: (line: string) => void;
   readonly sleep: (ms: number) => Promise<void>;
   readonly pingMs: number;
+  readonly now?: () => number;
 };
 
 // Socket Mode until stopped: open a connection URL, ack every envelope at once, hand events_api payloads on, and on a
 // disconnect message or a closed socket open a fresh URL (Slack refreshes connections every few hours). A connection
 // that dies without a close (sleep, a dropped route) is found by a ping every pingMs: no frame and no pong since the
-// last one closes it and opens a fresh URL. Failures to connect back off from 1 s to 60 s. Resolves only when
-// stop.stopped is set (tests).
+// last one closes it and opens a fresh URL. A socket that closes or errors without either (no disconnect message, no
+// stale ping) prints SLACK_WATCH_CLOSED with the close code, its reason and how long it was open, so an unplanned
+// reconnect can be told apart from Slack's refresh (2026-12-01: MetDori's watcher reconnected with nothing logged
+// before it). Failures to connect back off from 1 s to 60 s. Resolves only when stop.stopped is set (tests).
 export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = { stopped: false }): Promise<void> => {
   let ready = false;
   let wait = 1000;
@@ -270,6 +273,8 @@ export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = {
       wait = Math.min(wait * 2, 60_000);
       continue;
     }
+    const now = deps.now ?? Date.now;
+    const openedAt = now();
     await new Promise<void>((done) => {
       let finished = false;
       let heard = true;
@@ -281,7 +286,14 @@ export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = {
         done();
       };
       const sock = deps.open(url, {
-        close: end,
+        close: (code, reason) => {
+          // a close after our own (disconnect message, stale ping) is the one we asked for: nothing new to say
+          if (!finished && !stop.stopped) {
+            const why = (reason ?? "").replace(/\s+/g, " ").trim() || "-";
+            deps.log(`SLACK_WATCH_CLOSED code ${code ?? "-"} reason ${why} after ${Math.round((now() - openedAt) / 1000)}s, opening a new connection`);
+          }
+          end();
+        },
         pong: () => {
           heard = true;
         },
@@ -360,8 +372,8 @@ export const startWatch = async (o: SlackWatchOptions, log: (line: string) => vo
       open: (url, on) => {
         const ws = new WebSocket(url);
         ws.addEventListener("message", (e) => on.message(String(e.data)));
-        ws.addEventListener("close", () => on.close());
-        ws.addEventListener("error", () => on.close());
+        ws.addEventListener("close", (e) => on.close(e.code, e.reason));
+        ws.addEventListener("error", (e) => on.close(undefined, `error ${(e as ErrorEvent).message ?? ""}`));
         ws.addEventListener("pong", () => on.pong());
         return { send: (d) => ws.send(d), close: () => ws.close(), ping: () => ws.ping() };
       },
