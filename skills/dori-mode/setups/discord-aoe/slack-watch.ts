@@ -299,7 +299,7 @@ export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = {
         },
         message: (data) => {
           heard = true;
-          let env: { envelope_id?: string; type?: string; reason?: string; payload?: { event?: SlackEvent } };
+          let env: { envelope_id?: string; type?: string; reason?: string; retry_attempt?: number; retry_reason?: string; payload?: { event?: SlackEvent } };
           try {
             env = JSON.parse(data);
           } catch {
@@ -317,6 +317,10 @@ export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = {
             end();
           } else if (env.type === "events_api" && env.payload?.event) {
             const ev = env.payload.event;
+            // Slack sends an event again when an earlier delivery was not acked, a socket closed in between included: the
+            // line shows whether a gap after SLACK_WATCH_CLOSED was filled (handle drops an event it already took); one
+            // line whatever the envelope holds, so a field cannot pass for a line of its own
+            if ((env.retry_attempt ?? 0) > 0) deps.log(`SLACK_EVENT_RETRY attempt ${env.retry_attempt} reason ${env.retry_reason || "-"} ${ev.type ?? "-"} ${ev.channel ?? "-"} ${ev.ts ?? "-"}`.replace(/[\r\n]+/g, " "));
             queue = queue.then(() => deps.handle(ev)).catch((e: unknown) => deps.log(`SLACK_EVENT_FAIL ${e instanceof Error ? e.message : String(e)}`));
           }
         },

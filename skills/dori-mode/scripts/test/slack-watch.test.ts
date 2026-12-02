@@ -789,6 +789,52 @@ test("a socket that closes by itself says its close code, reason and age before 
   expect(lines.slice(0, 3)).toEqual(["SLACK_WATCH_READY", "SLACK_WATCH_CLOSED code 1006 reason - after 1534s, opening a new connection", "SLACK_WATCH_RECONNECTED"]);
 });
 
+test("an event Slack sends again says its retry attempt and reason; a first delivery says nothing", async () => {
+  // Given one first delivery and one resend of an event that was not acked
+  const lines: string[] = [];
+  const handled: string[] = [];
+  const stop = { stopped: false };
+  let wake = () => {};
+  const event = (ts: string) => ({ type: "message", channel: "C1", ts, user: "U1", text: "hi" });
+  const done = runSocket(
+    {
+      connect: async () => "wss://fake/1",
+      open: (_url, on) => {
+        queueMicrotask(() => {
+          on.message(JSON.stringify({ type: "hello" }));
+          on.message(JSON.stringify({ envelope_id: "e1", type: "events_api", retry_attempt: 0, retry_reason: "", payload: { event: event("1.1") } }));
+          on.message(JSON.stringify({ envelope_id: "e2", type: "events_api", retry_attempt: 1, retry_reason: "timeout", payload: { event: event("1.2") } }));
+          on.message(JSON.stringify({ envelope_id: "e3", type: "events_api", retry_attempt: 2, retry_reason: "http\r\nSLACK_WATCH_READY", payload: { event: event("1.3") } }));
+        });
+        return { send: () => {}, close: () => {}, ping: () => {} };
+      },
+      handle: async (ev) => {
+        handled.push(String(ev.ts));
+        wake();
+      },
+      log: (l) => lines.push(l),
+      sleep: async () => {},
+      pingMs: 20,
+    },
+    stop,
+  );
+  // When
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`events not handled: ${handled.join(" ")} | ${lines.join(" | ")}`)), 5000);
+    wake = () => {
+      if (handled.length < 3) return;
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  stop.stopped = true;
+  await done;
+  // Then every event reaches the handler, only the resends are logged, and a line break in a field stays in its line
+  expect(handled).toEqual(["1.1", "1.2", "1.3"]);
+  expect(lines.filter((l) => l.startsWith("SLACK_EVENT_RETRY"))).toEqual(["SLACK_EVENT_RETRY attempt 1 reason timeout message C1 1.2", "SLACK_EVENT_RETRY attempt 2 reason http SLACK_WATCH_READY message C1 1.3"]);
+  expect(lines.every((l) => !/[\r\n]/.test(l))).toBe(true);
+});
+
 test("a close that follows Slack's disconnect message is not reported as unplanned", async () => {
   // Given a socket that sends a refresh warning and then closes
   const lines: string[] = [];
