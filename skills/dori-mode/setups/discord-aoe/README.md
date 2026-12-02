@@ -354,7 +354,9 @@ tokens are in `dori.env`, so the monitor can be armed before the owner has insta
   opens a new one. A socket that closes or errors on its own, with neither of those before it, prints
   `SLACK_WATCH_CLOSED code <code> reason <reason> after <N>s, opening a new connection` (`-` for a missing code or
   reason; an error has no code and its message as the reason), so an unplanned reconnect can be told apart from Slack's
-  refresh. A connection that cannot be opened is `SLACK_CONNECT_FAIL`, and an `auth.test` that fails at start
+  refresh. An event Slack sends again because an earlier delivery was not acked (a socket that closed in between
+  included) prints `SLACK_EVENT_RETRY attempt <n> reason <reason> <type> <channel> <ts>` before it is handled; one
+  already taken is still dropped. A connection that cannot be opened is `SLACK_CONNECT_FAIL`, and an `auth.test` that fails at start
   (Slack or the network down) is `SLACK_AUTH_FAIL`; both are retried from 1 s up to every 60 s instead of exiting.
 - **One watcher.** Slack hands each envelope to only one of an app's Socket Mode connections, so a second watcher
   (another terminal, an old monitor left running) takes messages away from the one the Dori's monitor reads. The
