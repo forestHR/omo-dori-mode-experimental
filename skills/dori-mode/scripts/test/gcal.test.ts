@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { checkApproval, gcalRun, isYes, redact } from "../src/gcal.ts";
+import { checkApproval, gcalRun, isYes, redact, type SlackCheck } from "../src/gcal.ts";
 import type { Question } from "../src/messenger/discord-cards.ts";
 
 const SECRET = "gcal-secret-XYZ-never-printed";
@@ -15,6 +15,10 @@ const CARDS = [card("Q1", "answered", "111"), card("Q2", "open", "222"), card("Q
 const OWNER = "900000000000000001";
 const authors: Record<string, string> = { "8/333": OWNER, "8/444": "900000000000000002" };
 const author = async (c: string, m: string) => authors[`${c}/${m}`];
+const SLACK_OWNER = "U0OWNER0001";
+const slackAuthors: Record<string, string> = { "D1/1797295419.443349": SLACK_OWNER, "D1/1797295419.443350": "U0OTHER0002" };
+const SLACK_OK = "https://forestlab.slack.com/archives/D1/p1797295419443349";
+const SLACK_OTHER = "https://forestlab.slack.com/archives/D1/p1797295419443350";
 
 test("approval: an answered yes card, a link to one, or a link Discord says the owner wrote passes; anything else is refused", async () => {
   expect(await checkApproval("Q1", CARDS)).toEqual({ ref: "Q1", kind: "card" });
@@ -36,6 +40,26 @@ test("only a plain yes approves: an answer with a negation anywhere, or no yes a
   for (const no of ["지우지 마", "안 넣어", "넣지 마세요", "아니", "네 아니 잠깐", "나중에", "보류", "no", "yes but not now", "몰라", ""]) expect([no, isYes(no)]).toEqual([no, false]);
   const dont = [...CARDS, card("Q4", "answered", "666", "지우지 마")];
   await expect(checkApproval("Q4", dont)).rejects.toThrow("GCAL_REFUSED approval_declined");
+});
+
+test("a Slack link passes only when Slack says the owner wrote it; a reply is read in its thread; anything else is refused", async () => {
+  const seen: string[] = [];
+  const slackAuthor = async (c: string, ts: string, thread?: string) => {
+    seen.push(`${c} ${ts} ${thread ?? "-"}`);
+    return slackAuthors[`${c}/${ts}`];
+  };
+  const slack: SlackCheck = { owner: SLACK_OWNER, author: slackAuthor };
+  expect(await checkApproval(SLACK_OK, CARDS, OWNER, author, slack)).toEqual({ ref: SLACK_OK, kind: "link" });
+  const reply = `${SLACK_OK}?thread_ts=1797295400.000100&cid=D1`;
+  expect(await checkApproval(reply, CARDS, OWNER, author, slack)).toEqual({ ref: reply, kind: "link" });
+  expect(seen).toEqual(["D1 1797295419.443349 -", "D1 1797295419.443349 1797295400.000100"]);
+  const cases: [string, string, SlackCheck][] = [
+    [SLACK_OK, "approval_unverifiable", {}], [SLACK_OK, "approval_unverifiable", { author: slackAuthor }], [SLACK_OK, "approval_unverifiable", { owner: SLACK_OWNER }],
+    ["https://forestlab.slack.com/archives/D1/p1797295419443351", "approval_unverifiable", slack], [SLACK_OTHER, "approval_not_owner", slack],
+    [`${SLACK_OK}?thread_ts=abc`, "approval_malformed", slack], ["https://slack.com.evil.example/archives/D1/p1797295419443349", "approval_malformed", slack],
+  ];
+  for (const [ref, code, s] of cases) await expect(checkApproval(ref, CARDS, OWNER, author, s)).rejects.toThrow(`GCAL_REFUSED ${code}`);
+  await expect(checkApproval(SLACK_OK, CARDS, OWNER, author, { owner: SLACK_OWNER, author: async () => { throw new Error("missing_scope"); } })).rejects.toThrow("GCAL_REFUSED approval_unverifiable");
 });
 
 test("a secret with a quote or backslash is hidden in printed lines, the log and every error", async () => {
@@ -78,6 +102,13 @@ beforeEach(() => {
       const who = authors[`${msg[1]}/${msg[2]}`];
       return who ? Response.json({ id: msg[2], author: { id: who } }) : Response.json({ message: "Unknown Message" }, { status: 404 });
     }
+    if (req.method === "POST" && u.pathname === "/slack/api/conversations.replies") {
+      const f = new URLSearchParams(await req.text());
+      hits.push({ method: "POST", path: "slack replies", body: Object.fromEntries(f) });
+      const ts = f.get("oldest") ?? "";
+      const who = slackAuthors[`${f.get("channel")}/${ts}`];
+      return Response.json(who ? { ok: true, messages: [{ ts, user: who }] } : { ok: false, error: "thread_not_found" });
+    }
     if (req.method === "POST" && u.pathname === "/macros/s/DEPLOY/exec") {
       const body = (await req.json()) as Record<string, unknown>;
       hits.push({ method: "POST", path: u.pathname, body });
@@ -100,6 +131,7 @@ afterEach(() => {
 const url = () => `http://127.0.0.1:${server.port}/macros/s/DEPLOY/exec`;
 const withDiscord = () => ({ DORI_GCAL_URL: url(), DORI_GCAL_SECRET: SECRET, DORI_DISCORD_TOKEN: `${Buffer.from("123456789012345678").toString("base64")}.x.y`,
   DORI_DISCORD_API: `http://127.0.0.1:${server.port}/api`, DORI_DISCORD_OWNER: OWNER });
+const withSlack = () => ({ DORI_GCAL_URL: url(), DORI_GCAL_SECRET: SECRET, DORI_SLACK_TOKEN: "xoxb-gcal-test", DORI_SLACK_API: `http://127.0.0.1:${server.port}/slack/api`, DORI_SLACK_OWNER_ID: SLACK_OWNER });
 const posts = () => hits.filter((h) => h.method === "POST").length;
 const dori = async (args: string[], env: Record<string, string> = { DORI_GCAL_URL: url(), DORI_GCAL_SECRET: SECRET }) => {
   // the address and secret reach the CLI only through its dori.env, as on a Dori
@@ -169,6 +201,28 @@ test("a made-up Discord link is refused with no POST: unreadable without Discord
   expect([fake.err.includes("approval_unverifiable"), other.err.includes("approval_not_owner")]).toEqual([true, true]);
   expect(posts()).toBe(0);
   expect(writes()).toEqual([]);
+});
+
+test("a Slack link the owner wrote is sent and logged as a link; another's, or one this Dori cannot read, is refused with no write", async () => {
+  reply = (b) => ({ ok: true, event: { id: "ev3", title: b.title, start: b.start, end: b.end, location: "", dori: true } });
+  const create = ["create", "--title", "x", "--start", "2026-11-12T10:00+09:00", "--end", "2026-11-12T11:00+09:00", "--approval"];
+  const ok = await dori([...create, SLACK_OK], withSlack());
+  expect(ok.code).toBe(0);
+  expect(hits.map((h) => `${h.method} ${h.path}`)).toEqual(["POST slack replies", "POST /macros/s/DEPLOY/exec", "GET /macros/echo"]);
+  expect(hits[0]!.body).toMatchObject({ channel: "D1", ts: "1797295419.443349", oldest: "1797295419.443349", latest: "1797295419.443349" });
+  expect(writes()).toMatchObject([{ action: "create", approval: SLACK_OK, approval_kind: "link", outcome: "ok" }]);
+  hits = [];
+  const other = await dori([...create, SLACK_OTHER], withSlack());
+  const blind = await dori([...create, SLACK_OK]);
+  expect([other.code, other.err.includes("approval_not_owner"), blind.code, blind.err.includes("approval_unverifiable")]).toEqual([1, true, 1, true]);
+  expect(hits.filter((h) => h.path === "/macros/s/DEPLOY/exec")).toEqual([]);
+  expect(writes()).toHaveLength(1);
+});
+
+test("--help prints every usage line of the command, not only its first, and stops at the next command", async () => {
+  const r = await dori(["read", "--help"]);
+  const heads = r.out.split("\n").map((l) => /^(?:dori |  )gcal (\w+)/.exec(l)?.[1]).filter(Boolean);
+  expect({ code: r.code, heads, mail: /^  mail /m.test(r.out) }).toEqual({ code: 0, heads: ["read", "create", "update", "delete"], mail: false });
 });
 
 test("the web app's refusal of an event without the 도리 mark is printed and logged as refused", async () => {

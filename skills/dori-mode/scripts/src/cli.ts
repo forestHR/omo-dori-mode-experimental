@@ -515,10 +515,12 @@ const USAGE = `dori <command> [options]
   gcal update <id> [--title T] [--start TIME] [--end TIME] [--location L] [--description D] [--reminder MIN] --approval REF
   gcal delete <id> --approval REF      (setups/gcal-apps-script/Code.gs): GCAL_EVENTS N and one JSON line per event, or
                                        GCAL_CREATED|UPDATED|DELETED <id> <json>; a write needs REF, an answered card id
-                                       (Q12) or a Discord link of the owner's approval, else GCAL_REFUSED and nothing sent;
+                                       (Q12) or a Discord or Slack link of the owner's approval message (the author is
+                                       read from Discord or Slack), else GCAL_REFUSED and nothing sent;
                                        only events 도리 made (tag dori=1, description "[도리] <request id>") change; the
                                        reminder defaults to 30 minutes; each write is a line in <stateDir>/gcal/writes.jsonl
-                                       (env: DORI_GCAL_URL, DORI_GCAL_SECRET, never printed)
+                                       (env: DORI_GCAL_URL, DORI_GCAL_SECRET, never printed; a Slack link needs
+                                       DORI_SLACK_TOKEN and DORI_SLACK_OWNER_ID)
   mail list [--since DAY] [--until DAY] [--from ADDR|@DOMAIN] [--limit N]
   mail read <uid>
   mail draft <uid> --text T | --text-file FILE
@@ -676,14 +678,16 @@ const many = (name: string): string[] => ((flags.values[name] as string[] | unde
 const evidences = (): string[] => ((flags.values.evidence as string[] | undefined) ?? []).map((t) => t.trim());
 const evidence = (): string => evidences().at(-1) || die("--evidence is required");
 
-// `dori <command> --help`: that command's lines of USAGE
+// `dori <command> --help`: that command's lines of USAGE, every usage line it has (gcal read, gcal create, ...) and their
+// notes, up to the next command's line
 const helpFor = (cmd: string): string => {
   const lines = USAGE.split("\n");
-  const at = lines.findIndex((l) => new RegExp(`^  ${cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`).test(l));
+  const own = new RegExp(`^  ${cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`);
+  const at = lines.findIndex((l) => own.test(l));
   if (!cmd || at < 0) return USAGE;
   const out = [lines[at] ?? ""];
   for (const l of lines.slice(at + 1)) {
-    if (/^  \S/.test(l)) break;
+    if (/^  \S/.test(l) && !own.test(l)) break;
     out.push(l);
   }
   return `dori ${out.join("\n").trim()}`;
@@ -2529,6 +2533,21 @@ try {
             if (!token || discordBotProblem(token)) return undefined;
             const dc = new Discord(fetchHttp, realClock, token, discordApi()).once();
             return async (channel: string, message: string) => (await dc.call<{ author?: { id?: string } }>("GET", `/channels/${channel}/messages/${message}`)).author?.id;
+          })(),
+          // a Slack link is the owner's only if Slack says DORI_SLACK_OWNER_ID wrote it; conversations.replies shows a
+          // thread's first message too, so one read covers a message in a channel and a reply in a thread
+          slack: (() => {
+            const owner = process.env.DORI_SLACK_OWNER_ID?.trim();
+            const token = process.env.DORI_SLACK_TOKEN?.trim();
+            if (!token) return { owner };
+            const sl = new Slack(fetchHttp, realClock, { token, cookie: process.env.DORI_SLACK_COOKIE }, process.env.DORI_SLACK_API?.trim() || undefined);
+            return {
+              owner,
+              author: async (channel: string, ts: string, threadTs?: string) => {
+                const r = await sl.call("conversations.replies", { channel, ts: threadTs ?? ts, oldest: ts, latest: ts, inclusive: true, limit: 1 }, undefined, true);
+                return ((r.messages ?? []) as { ts?: string; user?: string }[]).find((m) => m.ts === ts)?.user;
+              },
+            };
           })(),
         });
         for (const line of lines) console.log(line);
