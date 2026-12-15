@@ -1,7 +1,7 @@
 // dori gcal: the owner's default Google Calendar through the Apps Script web app in setups/gcal-apps-script/Code.gs.
 // The web app's address and secret come from dori.env (DORI_GCAL_URL, DORI_GCAL_SECRET) and never reach a line this
-// prints or logs. A write (create, update, delete) needs the approval the owner answered: an answered card id (Q<n>) or
-// a Discord message link; without one nothing is sent. The web app checks the same again, plus the 도리 mark.
+// prints or logs. A write (create, update, delete) needs the approval the owner answered: an answered card id (Q<n>), a
+// Discord message link or a Slack message link; without one nothing is sent. The web app checks the same again, plus the 도리 mark.
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -20,6 +20,10 @@ export type Approval = { ref: string; kind: "card" | "link" };
 
 const CARD = /^Q\d+$/;
 const DISCORD_LINK = /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(?:\d+|@me)\/(\d+)\/(\d+)$/;
+// Slack's "copy link": https://<workspace>.slack.com/archives/<channel>/p<ts without its dot>, with ?thread_ts=<ts>&cid=...
+// when the message is a reply in a thread
+const SLACK_LINK = /^https:\/\/[a-z0-9-]+\.slack\.com\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})(?:\?([^#\s]*))?$/;
+const SLACK_TS = /^\d{10}\.\d{6}$/;
 // An approval is an answer that starts with a yes and holds no negation anywhere ("지우지 마", "안 넣어", "not now"); anything
 // else is not one. A false refusal costs one more card; a false approval writes the owner's calendar.
 const YES = /^\s*(?:네|예|응|어|그래|좋아|좋아요|승인|진행|넣어|만들어|고쳐|지워|해|해줘|해 줘|맞아|ok|okay|yes|y|approve|go)(?=$|[\s.,!~ㄹㅎ]|요|주|줘)/i;
@@ -38,17 +42,35 @@ const answeredYes = (q: Question, named: string): Approval["kind"] => {
 
 // The author of one Discord message, read from Discord itself; undefined when this Dori cannot look it up.
 export type MessageAuthor = (channel: string, message: string) => Promise<string | undefined>;
+// The Slack user who wrote one Slack message (ts), read from Slack itself; threadTs when the message is a reply in a
+// thread; undefined when this Dori cannot look it up.
+export type SlackAuthor = (channel: string, ts: string, threadTs?: string) => Promise<string | undefined>;
+export type SlackCheck = { readonly owner?: string; readonly author?: SlackAuthor };
 
 // The owner's approval for a write: a card he answered with something other than a no (dori ask), or a link to a
-// message Discord says he wrote. A link to a card is judged as that card. A link that cannot be checked is refused.
-export const checkApproval = async (ref: string | undefined, cards: readonly Question[], owner = "", author?: MessageAuthor): Promise<Approval> => {
+// message Discord or Slack says he wrote. A link to a card is judged as that card. A link that cannot be checked is
+// refused.
+export const checkApproval = async (ref: string | undefined, cards: readonly Question[], owner = "", author?: MessageAuthor, slack: SlackCheck = {}): Promise<Approval> => {
   const r = ref?.trim() ?? "";
-  if (!r) refused("no_approval: a write needs --approval <answered card id | Discord link of the owner's approval>");
+  if (!r) refused("no_approval: a write needs --approval <answered card id | Discord or Slack link of the owner's approval>");
   if (CARD.test(r)) {
     const q = cards.find((c) => c.id === r) ?? refused(`approval_unknown: no card ${r} in this Dori's card records`);
     return { ref: r, kind: answeredYes(q, `card ${r}`) };
   }
-  const [, channel = "", message = ""] = DISCORD_LINK.exec(r) ?? refused("approval_malformed: --approval takes a card id (Q12) or a Discord message link");
+  const s = SLACK_LINK.exec(r);
+  if (s) {
+    const [, sChannel = "", sec = "", micro = "", query = ""] = s;
+    const ts = `${sec}.${micro}`;
+    const thread = new URLSearchParams(query).get("thread_ts") ?? undefined;
+    if (thread !== undefined && !SLACK_TS.test(thread)) refused("approval_malformed: the Slack link's thread_ts is not a Slack timestamp");
+    const sOwner = slack.owner?.trim() ?? "";
+    if (!sOwner || !slack.author) refused("approval_unverifiable: this Dori cannot read that Slack message's author (DORI_SLACK_TOKEN and DORI_SLACK_OWNER_ID)");
+    const who = await slack.author!(sChannel, ts, thread && thread !== ts ? thread : undefined).catch(() => undefined);
+    if (who === undefined) refused("approval_unverifiable: Slack did not show that message to this Dori's token");
+    if (who !== sOwner) refused("approval_not_owner: that Slack message is not the owner's");
+    return { ref: r, kind: "link" };
+  }
+  const [, channel = "", message = ""] = DISCORD_LINK.exec(r) ?? refused("approval_malformed: --approval takes a card id (Q12), a Discord message link or a Slack message link");
   const card = cards.find((c) => c.message === message);
   if (card) return { ref: r, kind: answeredYes(card, `that link is card ${card.id}, which`) };
   if (!owner || !author) refused("approval_unverifiable: this Dori cannot read that message's author (DORI_DISCORD_TOKEN and DORI_DISCORD_OWNER)");
@@ -159,7 +181,7 @@ export const appendWrite = (file: string, rec: WriteRecord): void => {
 
 export type GcalDeps = {
   url?: string; secret?: string; envFile: string; cards: () => readonly Question[]; writesFile: string;
-  now: () => Date; newId: () => string; fetch?: Fetch; owner?: string; author?: MessageAuthor;
+  now: () => Date; newId: () => string; fetch?: Fetch; owner?: string; author?: MessageAuthor; slack?: SlackCheck;
 };
 
 // One dori gcal call: the lines to print. Throws GcalError for a refusal or failure (its message is safe to print).
@@ -186,7 +208,7 @@ const gcalCall = async (action: GcalAction, o: GcalOptions, d: GcalDeps): Promis
   const secret = d.secret?.trim() ?? "";
   const missing = [url ? "" : "DORI_GCAL_URL", secret ? "" : "DORI_GCAL_SECRET"].filter(Boolean);
   if (missing.length) throw new GcalError("GCAL_NOT_CONFIGURED", `${missing.join(" and ")} not set in ${d.envFile} (the owner puts them there; see setups/gcal-apps-script/README.md)`);
-  const approval = action === "read" ? undefined : await checkApproval(o.approval, d.cards(), d.owner?.trim() ?? "", d.author);
+  const approval = action === "read" ? undefined : await checkApproval(o.approval, d.cards(), d.owner?.trim() ?? "", d.author, d.slack);
   const body = gcalBody(action, o, d.newId);
   // the write log is the lasting record of request ids: one that already made an event is not sent again, however far
   // that event was moved since (the web app's own lookup only searches a year around it)
