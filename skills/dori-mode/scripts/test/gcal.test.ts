@@ -16,7 +16,9 @@ const OWNER = "900000000000000001";
 const authors: Record<string, string> = { "8/333": OWNER, "8/444": "900000000000000002" };
 const author = async (c: string, m: string) => authors[`${c}/${m}`];
 const SLACK_OWNER = "U0OWNER0001";
-const slackAuthors: Record<string, string> = { "D1/1797295419.443349": SLACK_OWNER, "D1/1797295419.443350": "U0OTHER0002" };
+// 1797295400.000100 is a thread's first message, written by the owner
+const slackAuthors: Record<string, string> = { "D1/1797295419.443349": SLACK_OWNER, "D1/1797295419.443350": "U0OTHER0002", "D1/1797295400.000100": SLACK_OWNER };
+const THREAD = "?thread_ts=1797295400.000100&cid=D1";
 const SLACK_OK = "https://forestlab.slack.com/archives/D1/p1797295419443349";
 const SLACK_OTHER = "https://forestlab.slack.com/archives/D1/p1797295419443350";
 
@@ -104,10 +106,14 @@ beforeEach(() => {
     }
     if (req.method === "POST" && u.pathname === "/slack/api/conversations.replies") {
       const f = new URLSearchParams(await req.text());
-      hits.push({ method: "POST", path: "slack replies", body: Object.fromEntries(f) });
-      const ts = f.get("oldest") ?? "";
-      const who = slackAuthors[`${f.get("channel")}/${ts}`];
-      return Response.json(who ? { ok: true, messages: [{ ts, user: who }] } : { ok: false, error: "thread_not_found" });
+      hits.push({ method: "POST", path: "slack replies", body: { ...Object.fromEntries(f), auth: req.headers.get("authorization") ?? "" } });
+      // like Slack, the thread's first message (ts) comes back first, then the messages between oldest and latest
+      const at = (ts: string) => slackAuthors[`${f.get("channel")}/${ts}`];
+      const parent = f.get("ts") ?? "";
+      const linked = f.get("oldest") ?? "";
+      if (!at(parent)) return Response.json({ ok: false, error: "thread_not_found" });
+      const messages = [{ ts: parent, user: at(parent) }, ...(linked !== parent && at(linked) ? [{ ts: linked, user: at(linked) }] : [])];
+      return Response.json({ ok: true, messages: messages.slice(0, Number(f.get("limit")) || undefined) });
     }
     if (req.method === "POST" && u.pathname === "/macros/s/DEPLOY/exec") {
       const body = (await req.json()) as Record<string, unknown>;
@@ -209,7 +215,7 @@ test("a Slack link the owner wrote is sent and logged as a link; another's, or o
   const ok = await dori([...create, SLACK_OK], withSlack());
   expect(ok.code).toBe(0);
   expect(hits.map((h) => `${h.method} ${h.path}`)).toEqual(["POST slack replies", "POST /macros/s/DEPLOY/exec", "GET /macros/echo"]);
-  expect(hits[0]!.body).toMatchObject({ channel: "D1", ts: "1797295419.443349", oldest: "1797295419.443349", latest: "1797295419.443349" });
+  expect(hits[0]!.body).toEqual({ channel: "D1", ts: "1797295419.443349", oldest: "1797295419.443349", latest: "1797295419.443349", inclusive: "true", auth: "Bearer xoxb-gcal-test" });
   expect(writes()).toMatchObject([{ action: "create", approval: SLACK_OK, approval_kind: "link", outcome: "ok" }]);
   hits = [];
   const other = await dori([...create, SLACK_OTHER], withSlack());
@@ -217,6 +223,19 @@ test("a Slack link the owner wrote is sent and logged as a link; another's, or o
   expect([other.code, other.err.includes("approval_not_owner"), blind.code, blind.err.includes("approval_unverifiable")]).toEqual([1, true, 1, true]);
   expect(hits.filter((h) => h.path === "/macros/s/DEPLOY/exec")).toEqual([]);
   expect(writes()).toHaveLength(1);
+});
+
+test("a Slack reply in a thread is read in that thread and judged by its own author, not the thread's first message", async () => {
+  reply = (b) => ({ ok: true, event: { id: "ev4", title: b.title, start: b.start, end: b.end, location: "", dori: true } });
+  const create = ["create", "--title", "x", "--start", "2026-11-12T10:00+09:00", "--end", "2026-11-12T11:00+09:00", "--approval"];
+  const ok = await dori([...create, `${SLACK_OK}${THREAD}`], withSlack());
+  expect(ok.code).toBe(0);
+  expect(hits[0]!.body).toEqual({ channel: "D1", ts: "1797295400.000100", oldest: "1797295419.443349", latest: "1797295419.443349", inclusive: "true", auth: "Bearer xoxb-gcal-test" });
+  hits = [];
+  // the owner started the thread, but someone else wrote the linked reply
+  const other = await dori([...create, `${SLACK_OTHER}${THREAD}`], withSlack());
+  expect([other.code, other.err.includes("approval_not_owner")]).toEqual([1, true]);
+  expect(hits.filter((h) => h.path === "/macros/s/DEPLOY/exec")).toEqual([]);
 });
 
 test("--help prints every usage line of the command, not only its first, and stops at the next command", async () => {

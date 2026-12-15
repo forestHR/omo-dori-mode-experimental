@@ -2535,7 +2535,8 @@ try {
             return async (channel: string, message: string) => (await dc.call<{ author?: { id?: string } }>("GET", `/channels/${channel}/messages/${message}`)).author?.id;
           })(),
           // a Slack link is the owner's only if Slack says DORI_SLACK_OWNER_ID wrote it; conversations.replies shows a
-          // thread's first message too, so one read covers a message in a channel and a reply in a thread
+          // thread's first message too, so one read covers a message in a channel and a reply in a thread. No limit: the
+          // thread's first message may come back ahead of the reply, so the linked ts is picked out of what comes back
           slack: (() => {
             const owner = process.env.DORI_SLACK_OWNER_ID?.trim();
             const token = process.env.DORI_SLACK_TOKEN?.trim();
@@ -2544,7 +2545,7 @@ try {
             return {
               owner,
               author: async (channel: string, ts: string, threadTs?: string) => {
-                const r = await sl.call("conversations.replies", { channel, ts: threadTs ?? ts, oldest: ts, latest: ts, inclusive: true, limit: 1 }, undefined, true);
+                const r = await sl.call("conversations.replies", { channel, ts: threadTs ?? ts, oldest: ts, latest: ts, inclusive: true }, undefined, true);
                 return ((r.messages ?? []) as { ts?: string; user?: string }[]).find((m) => m.ts === ts)?.user;
               },
             };
