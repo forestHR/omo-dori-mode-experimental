@@ -1031,7 +1031,7 @@ test("a channel Slack refuses or never answers is given up with SLACK_CATCHUP_FA
   expect(w.rows().map((r) => r.content)).toEqual(["a", "b", "x", "c", "live"]);
 });
 
-test("a message a catch-up took in is not taken in again for ten minutes, however many catch-ups read, a second one right behind included", async () => {
+test("a message a catch-up took in is not taken in again while a copy may still wait in the queue, however many catch-ups read or how long they take", async () => {
   // Given a watcher over 11 watched channels whose history holds 200 posts each: 2,200 more than the 2,000 seen kept
   const channels = Array.from({ length: 11 }, (_, i) => `CW${i}`);
   const rows: Record<string, unknown>[] = [];
@@ -1056,9 +1056,15 @@ test("a message a catch-up took in is not taken in again for ten minutes, howeve
   // Then every post went in once, and the resend is dropped
   expect(rows.length).toBe(2200);
   expect(await resend()).toBeNull();
-  // When a catch-up runs more than ten minutes later, long after Slack resends anything
+  // When another catch-up starts more than ten minutes after the first took the post in, with Slack's copy of it already
+  // waiting in the queue behind it (the catch-ups ahead of the copy took that long)
   clock = 11 * 60_000;
-  await watch.catchUp(1_700_000_400_000, 1_700_000_500_000);
+  await watch.catchUp(1_700_000_400_000, 1_700_000_500_000, () => 1);
+  // Then the waiting copy is still dropped
+  expect(await resend()).toBeNull();
+  // When a catch-up runs more than ten minutes later with nothing behind it, long after Slack resends anything
+  clock = 11 * 60_000;
+  await watch.catchUp(1_700_000_600_000, 1_700_000_700_000);
   // Then that old post is no longer held apart (it left the bounded seen cache long ago)
   expect(await resend()).not.toBeNull();
 });

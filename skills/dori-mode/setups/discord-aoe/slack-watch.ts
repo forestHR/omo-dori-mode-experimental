@@ -213,12 +213,14 @@ export class SlackWatch {
   // took in. One SLACK_CATCHUP line per channel says what was read and added. A channel whose history does not answer
   // within historyMs is given up (SLACK_CATCHUP_FAIL), so it cannot hold the live events queued behind it. Thread replies
   // are not in conversations.history and are not read back; Slack's own resend still covers those.
-  async catchUp(closedAt: number, reopenedAt: number): Promise<void> {
+  async catchUp(closedAt: number, reopenedAt: number, queuedBehind: () => number = () => 0): Promise<void> {
     const ts = (ms: number) => (ms / 1000).toFixed(6);
     const before = ts(closedAt - 60_000);
     const latest = ts(reopenedAt);
     const ms = this.deps.historyMs ?? 15_000;
-    for (const [key, at] of this.caught) if (this.deps.now() - at > CAUGHT_KEEP_MS) this.caught.delete(key);
+    // an old entry goes only while nothing waits in the queue behind this catch-up: a live copy already received waits there,
+    // however long the catch-ups ahead of it take, and must still find its message taken
+    if (queuedBehind() === 0) for (const [key, at] of this.caught) if (this.deps.now() - at > CAUGHT_KEEP_MS) this.caught.delete(key);
     const found: { channel: string; m: SlackEvent }[] = [];
     const counts = new Map<string, { since: string; read: number; added: number; more: boolean }>();
     for (const channel of new Set([...this.last.keys(), ...this.o.watched])) {
@@ -305,7 +307,7 @@ export type SocketDeps = {
   readonly now?: () => number;
   // after the connection that follows an unplanned close says hello: read back what may have come in the gap, queued
   // behind the events already received so the inbox keeps Slack's order
-  readonly catchUp?: (closedAt: number, reopenedAt: number) => Promise<unknown>;
+  readonly catchUp?: (closedAt: number, reopenedAt: number, queuedBehind: () => number) => Promise<unknown>;
 };
 
 // Socket Mode until stopped: open a connection URL, ack every envelope at once, hand events_api payloads on, and on a
@@ -320,6 +322,12 @@ export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = {
   let wait = 1000;
   // one event at a time, in the order Slack sent them, so the inbox keeps that order
   let queue: Promise<unknown> = Promise.resolve();
+  // how many queued jobs (events, catch-ups) have not finished, the running one included
+  let pending = 0;
+  const enqueue = (job: () => Promise<unknown>, fail: (e: unknown) => void): void => {
+    pending++;
+    queue = queue.then(job).catch(fail).finally(() => pending--);
+  };
   // when the first unplanned close since the last catch-up happened; a planned refresh leaves it unset
   let gapSince: number | undefined;
   while (!stop.stopped) {
@@ -374,7 +382,7 @@ export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = {
             const gap = gapSince;
             const reopened = now();
             gapSince = undefined;
-            if (gap !== undefined && deps.catchUp) queue = queue.then(() => deps.catchUp?.(gap, reopened)).catch((e: unknown) => deps.log(`SLACK_CATCHUP_FAIL ${e instanceof Error ? e.message : String(e)}`.replace(/[\r\n]+/g, " ")));
+            if (gap !== undefined && deps.catchUp) enqueue(async () => deps.catchUp?.(gap, reopened, () => pending - 1), (e: unknown) => deps.log(`SLACK_CATCHUP_FAIL ${e instanceof Error ? e.message : String(e)}`.replace(/[\r\n]+/g, " ")));
           } else if (env.type === "disconnect") {
             deps.log(`SLACK_WATCH_REFRESH ${env.reason ?? "disconnect"}`);
             sock.close();
@@ -385,7 +393,7 @@ export const runSocket = async (deps: SocketDeps, stop: { stopped: boolean } = {
             // line shows whether a gap after SLACK_WATCH_CLOSED was filled (handle drops an event it already took); one
             // line whatever the envelope holds, so a field cannot pass for a line of its own
             if ((env.retry_attempt ?? 0) > 0) deps.log(`SLACK_EVENT_RETRY attempt ${env.retry_attempt} reason ${env.retry_reason || "-"} ${ev.type ?? "-"} ${ev.channel ?? "-"} ${ev.ts ?? "-"}`.replace(/[\r\n]+/g, " "));
-            queue = queue.then(() => deps.handle(ev)).catch((e: unknown) => deps.log(`SLACK_EVENT_FAIL ${e instanceof Error ? e.message : String(e)}`));
+            enqueue(() => deps.handle(ev), (e: unknown) => deps.log(`SLACK_EVENT_FAIL ${e instanceof Error ? e.message : String(e)}`));
           }
         },
       });
@@ -449,7 +457,7 @@ export const startWatch = async (o: SlackWatchOptions, log: (line: string) => vo
         return { send: (d) => ws.send(d), close: () => ws.close(), ping: () => ws.ping() };
       },
       handle: (ev) => watch.handle(ev),
-      catchUp: (closedAt, reopenedAt) => watch.catchUp(closedAt, reopenedAt),
+      catchUp: (closedAt, reopenedAt, queuedBehind) => watch.catchUp(closedAt, reopenedAt, queuedBehind),
       log,
       sleep: (ms) => Bun.sleep(ms),
       pingMs,
