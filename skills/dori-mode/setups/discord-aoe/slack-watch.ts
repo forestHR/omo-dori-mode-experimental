@@ -72,6 +72,7 @@ export type Addressed = "dm" | "mention" | "own-thread" | "name" | "watched" | n
 // (chat.postMessage) or as subtype bot_message without one.
 const POST_SUBTYPES: ReadonlySet<string | undefined> = new Set([undefined, "thread_broadcast", "file_share", "bot_message"]);
 const SEEN_MAX = 2000;
+const CAUGHT_KEEP_MS = 10 * 60_000;
 
 export type WatchDeps = {
   readonly call: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -96,9 +97,10 @@ export class SlackWatch {
   // the newest message seen in each channel, any post (the Dori's own too): where a catch-up after an unplanned close
   // starts reading
   private readonly last = new Map<string, string>();
-  // what the last catch-up took in, kept apart from the bounded seen cache until the next catch-up: a live copy Slack
-  // sends of a gap message later is dropped however many messages the catch-up read
-  private caught = new Set<string>();
+  // what catch-ups took in and when, kept apart from the bounded seen cache for CAUGHT_KEEP_MS: a live copy Slack sends of
+  // a gap message later (its resends come within 5 minutes) is dropped however many messages catch-ups read, a second
+  // catch-up queued right behind the first included
+  private readonly caught = new Map<string, number>();
   private reactOff = false;
   constructor(
     private readonly o: SlackWatchOptions,
@@ -216,7 +218,7 @@ export class SlackWatch {
     const before = ts(closedAt - 60_000);
     const latest = ts(reopenedAt);
     const ms = this.deps.historyMs ?? 15_000;
-    this.caught = new Set();
+    for (const [key, at] of this.caught) if (this.deps.now() - at > CAUGHT_KEEP_MS) this.caught.delete(key);
     const found: { channel: string; m: SlackEvent }[] = [];
     const counts = new Map<string, { since: string; read: number; added: number; more: boolean }>();
     for (const channel of new Set([...this.last.keys(), ...this.o.watched])) {
@@ -239,7 +241,7 @@ export class SlackWatch {
     found.sort((x, y) => Number(x.m.ts) - Number(y.m.ts));
     for (const { channel, m } of found) {
       if (!(await this.handle({ ...m, type: "message", channel, thread_ts: m.thread_ts === m.ts ? undefined : m.thread_ts }))) continue;
-      this.caught.add(`${channel}:${m.ts}`);
+      this.caught.set(`${channel}:${m.ts}`, this.deps.now());
       const c = counts.get(channel);
       if (c) c.added++;
     }

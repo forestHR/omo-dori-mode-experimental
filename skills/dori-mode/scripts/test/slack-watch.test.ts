@@ -1031,25 +1031,36 @@ test("a channel Slack refuses or never answers is given up with SLACK_CATCHUP_FA
   expect(w.rows().map((r) => r.content)).toEqual(["a", "b", "x", "c", "live"]);
 });
 
-test("a message a catch-up took in is never taken in again, however many the catch-up read", async () => {
+test("a message a catch-up took in is not taken in again for ten minutes, however many catch-ups read, a second one right behind included", async () => {
   // Given a watcher over 11 watched channels whose history holds 200 posts each: 2,200 more than the 2,000 seen kept
   const channels = Array.from({ length: 11 }, (_, i) => `CW${i}`);
   const rows: Record<string, unknown>[] = [];
+  let clock = 0;
+  let empty = false;
   const watch = new SlackWatch(slackWatchOptions({ DORI_SLACK_WATCH_CHANNELS: channels.join(",") }, scratch()), { userId: "UBOT", botId: "BBOT" }, {
     call: async (method, params) => method === "conversations.history"
-      ? { ok: true, messages: Array.from({ length: 200 }, (_, i) => ({ type: "message", user: "UGUEST", text: "글", ts: `1700000000.${String(channels.indexOf(String(params.channel)) * 1000 + 999 - i).padStart(6, "0")}` })) }
+      ? { ok: true, messages: empty ? [] : Array.from({ length: 200 }, (_, i) => ({ type: "message", user: "UGUEST", text: "글", ts: `1700000000.${String(channels.indexOf(String(params.channel)) * 1000 + 999 - i).padStart(6, "0")}` })) }
       : { ok: true, user: { name: "guest" } },
     threads: async () => [],
     append: (row) => rows.push(row),
     log: () => {},
-    now: () => 0,
+    now: () => clock,
   });
-  // When the catch-up runs, and then Slack sends the oldest of those posts again as a live event
+  const resend = () => watch.handle({ type: "message", channel: "CW0", user: "UGUEST", text: "글", ts: "1700000000.000800" });
+  // When a catch-up runs, a second one (a second unplanned close) runs right behind it and reads nothing, and then
+  // Slack sends the oldest of the first one's posts again
   await watch.catchUp(1_700_000_000_000, 1_700_000_100_000);
-  const again = await watch.handle({ type: "message", channel: "CW0", user: "UGUEST", text: "글", ts: "1700000000.000800" });
+  empty = true;
+  clock = 60_000;
+  await watch.catchUp(1_700_000_200_000, 1_700_000_300_000);
   // Then every post went in once, and the resend is dropped
   expect(rows.length).toBe(2200);
-  expect(again).toBeNull();
+  expect(await resend()).toBeNull();
+  // When a catch-up runs more than ten minutes later, long after Slack resends anything
+  clock = 11 * 60_000;
+  await watch.catchUp(1_700_000_400_000, 1_700_000_500_000);
+  // Then that old post is no longer held apart (it left the bounded seen cache long ago)
+  expect(await resend()).not.toBeNull();
 });
 
 test("without tokens the watcher is off and exits 0; a member's token is refused", async () => {
