@@ -39,8 +39,10 @@ const fakeSlack = () => {
   let pings = 0;
   // unreact (or unreactBy[ts] for one message): what reactions.remove answers - "" ok, an error code, "stall" never,
   // "hold" only on release("remove"); reactHold: reactions.add answers only on release("add")
-  const failing = { auth: 0, reactScope: false, reactStall: false, reactHold: false, unreact: "", unreactBy: {} as Record<string, string> };
+  const failing = { auth: 0, reactScope: false, reactStall: false, reactHold: false, unreact: "", unreactBy: {} as Record<string, string>, history: {} as Record<string, string> };
   const held = { add: [] as (() => void)[], remove: [] as (() => void)[] };
+  // conversations.history: each channel's messages, oldest first; answered newest first after oldest, as Slack does
+  const history: Record<string, { ts: string; [field: string]: unknown }[]> = {};
   const release = (kind?: "add" | "remove") => {
     for (const k of kind ? [kind] : (["add", "remove"] as const)) for (const r of held[k].splice(0)) r();
   };
@@ -73,6 +75,8 @@ const fakeSlack = () => {
       if (method === "reactions.remove" && unreact) return Response.json({ ok: false, error: unreact });
       if (method === "reactions.add") return failing.reactScope ? Response.json({ ok: false, error: "missing_scope" }) : reply({});
       if (method === "reactions.remove") return reply({});
+      if (method === "conversations.history" && failing.history[String(body.channel)]) return Response.json({ ok: false, error: failing.history[String(body.channel)] });
+      if (method === "conversations.history") return reply({ messages: (history[String(body.channel)] ?? []).filter((m) => Number(m.ts) > Number(body.oldest)).reverse(), has_more: false });
       return Response.json({ ok: false, error: "unknown_method" });
     },
     websocket: {
@@ -113,7 +117,7 @@ const fakeSlack = () => {
     sockets.at(-1)?.send(JSON.stringify({ envelope_id: envelope, type: "events_api", payload: { event } }));
     return envelope;
   };
-  return { calls, acks, sockets, opens: () => opens, pings: () => pings, failing, release, until, changed, event, api: `http://localhost:${port}/api`, server };
+  return { calls, acks, sockets, opens: () => opens, pings: () => pings, failing, release, until, changed, event, history, api: `http://localhost:${port}/api`, server };
 };
 
 const watcher = async (slack: ReturnType<typeof fakeSlack>, threads: object[] = [], pingMs = 30_000, env: Record<string, string> = {}, reactMs = 3000) => {
@@ -877,6 +881,133 @@ test("a close that follows Slack's disconnect message is not reported as unplann
   await done;
   // Then
   expect(lines.slice(0, 3)).toEqual(["SLACK_WATCH_READY", "SLACK_WATCH_REFRESH warning", "SLACK_WATCH_RECONNECTED"]);
+});
+
+test("after an unplanned close or a silent connection the next connection reads back the gap once; Slack's planned refresh does not", async () => {
+  // Given sockets that close by themselves (1006), go silent, and are refreshed by Slack, in that order
+  const lines: string[] = [];
+  const caught: number[] = [];
+  const stop = { stopped: false };
+  let clock = 1_000;
+  let opens = 0;
+  let wake = () => {};
+  const done = runSocket(
+    {
+      connect: async () => `wss://fake/${opens + 1}`,
+      open: (_url, on) => {
+        const n = ++opens;
+        queueMicrotask(() => {
+          on.message(JSON.stringify({ type: "hello" }));
+          clock += 1_000;
+          if (n === 1) on.close(1006, "");
+          if (n === 3) {
+            on.message(JSON.stringify({ type: "disconnect", reason: "refresh_requested" }));
+            on.close(1000, "bye");
+          }
+        });
+        // the second socket never answers a ping, so the health check finds it silent
+        return { send: () => {}, close: () => {}, ping: () => {} };
+      },
+      handle: async () => {},
+      catchUp: async (at) => {
+        caught.push(at);
+        wake();
+      },
+      log: (l) => {
+        lines.push(l);
+        wake();
+      },
+      sleep: async () => {},
+      pingMs: 20,
+      now: () => clock,
+    },
+    stop,
+  );
+  // When the fourth connection says hello
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`not four connections: ${lines.join(" | ")}`)), 5000);
+    wake = () => {
+      if (opens < 4 || lines.filter((l) => l === "SLACK_WATCH_RECONNECTED").length < 3) return;
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  stop.stopped = true;
+  await done;
+  // Then the close and the silent connection were each read back once, at the time they ended, and the refresh was not
+  expect(lines.slice(0, 7)).toEqual(["SLACK_WATCH_READY", "SLACK_WATCH_CLOSED code 1006 reason - after 1s, opening a new connection", "SLACK_WATCH_RECONNECTED",
+    "SLACK_WATCH_STALE no frame or pong for 0.02s, opening a new connection", "SLACK_WATCH_RECONNECTED", "SLACK_WATCH_REFRESH refresh_requested", "SLACK_WATCH_RECONNECTED"]);
+  expect(caught).toEqual([2_000, 3_000]);
+});
+
+test("a gap after an unplanned close is read back from Slack: what came in it arrives once, with eyes and SLACK_MSG, and nothing seen before comes again", async () => {
+  // Given a watched channel and an owner DM taken in live
+  const slack = fakeSlack();
+  const w = await watcher(slack, [], 30_000, { DORI_SLACK_WATCH_CHANNELS: "CW1" });
+  slack.event({ type: "message", channel_type: "im", channel: "D1", user: "UOWNER", text: "first", ts: "1700000000.000100" });
+  await slack.until("the live DM", () => w.msgs().length === 1);
+  // Slack's history: the live DM, a DM and a reply-holding parent written while the socket was down, and in the watched
+  // channel one post from an hour before the close and one from just before it
+  const now = Date.now() / 1000;
+  slack.history.D1 = [
+    { type: "message", user: "UOWNER", text: "first", ts: "1700000000.000100" },
+    { type: "message", user: "UOWNER", text: "끊긴 사이 글", ts: "1700000000.000200" },
+    { type: "message", user: "UOWNER", text: "답글 달린 글", ts: "1700000000.000300", thread_ts: "1700000000.000300" },
+  ];
+  slack.history.CW1 = [
+    { type: "message", user: "UGUEST", text: "한 시간 전", ts: (now - 3600).toFixed(6) },
+    { type: "message", user: "UGUEST", text: "감시 채널 글", ts: (now - 5).toFixed(6) },
+  ];
+  // When the socket closes by itself and a new one opens
+  slack.sockets.at(-1)?.close(4001, "gone");
+  await slack.until("both SLACK_CATCHUP lines", () => w.lines.filter((l) => l.startsWith("SLACK_CATCHUP ")).length === 2);
+  // Then the two DMs from the gap and the recent watched post are taken in, oldest first, and the live DM is not again
+  expect(w.rows().map((r) => [r.id, r.channel_id, r.addressed, r.thread_ts, r.content])).toEqual([
+    ["1700000000.000100", "D1", "dm", null, "first"],
+    ["1700000000.000200", "D1", "dm", null, "끊긴 사이 글"],
+    ["1700000000.000300", "D1", "dm", null, "답글 달린 글"],
+    [(now - 5).toFixed(6), "CW1", "watched", null, "감시 채널 글"],
+  ]);
+  expect(w.msgs()).toEqual([
+    "SLACK_MSG D1 - dm name-UOWNER (owner): first",
+    "SLACK_MSG D1 - dm name-UOWNER (owner): 끊긴 사이 글",
+    "SLACK_MSG D1 - dm name-UOWNER (owner): 답글 달린 글",
+    "SLACK_MSG CW1 " + (now - 5).toFixed(6) + " watched name-UGUEST: 감시 채널 글",
+  ]);
+  expect(slack.calls.filter((c) => c.method === "reactions.add").map((c) => c.body.timestamp)).toEqual(["1700000000.000100", "1700000000.000200", "1700000000.000300"]);
+  // the DM is read after its newest seen message, the watched channel (nothing seen) from a minute before the close
+  const reads = slack.calls.filter((c) => c.method === "conversations.history").map((c) => c.body);
+  expect(reads[0]).toEqual({ channel: "D1", oldest: "1700000000.000100", inclusive: false, limit: 200 });
+  expect(reads[1]).toMatchObject({ channel: "CW1", inclusive: false, limit: 200 });
+  expect(Number(reads[1]?.oldest)).toBeGreaterThan(now - 3600);
+  expect(Number(reads[1]?.oldest)).toBeLessThan(now - 5);
+  expect(w.lines.filter((l) => l.startsWith("SLACK_CATCHUP"))).toEqual([
+    "SLACK_CATCHUP D1 since 1700000000.000100 read 2 added 2",
+    `SLACK_CATCHUP CW1 since ${String(reads[1]?.oldest)} read 1 added 1`,
+  ]);
+  // When Slack's own resend of a gap message arrives afterwards
+  slack.event({ type: "message", channel_type: "im", channel: "D1", user: "UOWNER", text: "끊긴 사이 글", ts: "1700000000.000200" }, "env-resend");
+  slack.event({ type: "message", channel_type: "im", channel: "D1", user: "UOWNER", text: "끝", ts: "1700000000.000400" });
+  await slack.until("the closing DM", () => w.msgs().some((l) => l.endsWith(": 끝")));
+  // Then it is not taken in twice
+  expect(w.rows().filter((r) => r.id === "1700000000.000200").length).toBe(1);
+});
+
+test("a channel Slack will not read back says SLACK_CATCHUP_FAIL and the others are still read", async () => {
+  // Given two channels seen live; Slack refuses history for one of them
+  const slack = fakeSlack();
+  const w = await watcher(slack);
+  slack.event({ type: "message", channel_type: "im", channel: "D1", user: "UOWNER", text: "a", ts: "1700000000.000100" });
+  slack.event({ type: "message", channel_type: "im", channel: "D2", user: "UGUEST", text: "b", ts: "1700000000.000100" });
+  await slack.until("both DMs", () => w.msgs().length === 2);
+  slack.history.D2 = [{ type: "message", user: "UGUEST", text: "c", ts: "1700000000.000200" }];
+  slack.failing.history = { D1: "missing_scope" };
+  // When
+  slack.sockets.at(-1)?.close(4001, "gone");
+  await slack.until("the D2 catch-up", () => w.lines.some((l) => l.startsWith("SLACK_CATCHUP D2")));
+  // Then
+  expect(w.lines.filter((l) => l.startsWith("SLACK_CATCHUP"))).toEqual(["SLACK_CATCHUP_FAIL D1 since 1700000000.000100 slack conversations.history: missing_scope", "SLACK_CATCHUP D2 since 1700000000.000100 read 1 added 1"]);
+  expect(w.rows().map((r) => r.content)).toEqual(["a", "b", "c"]);
 });
 
 test("without tokens the watcher is off and exits 0; a member's token is refused", async () => {
